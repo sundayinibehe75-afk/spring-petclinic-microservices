@@ -1,19 +1,23 @@
-# reusable/ecr-login.yml
+# ecr-build-push.yml (reusable workflow, PETPLAT-49/53/105)
 #
-# Reusable workflow: build one Spring Petclinic service, scan it with Trivy,
-# and push the ARM64 image to ECR dev.
+# Builds one Spring Petclinic service, scans it with Trivy, and pushes the
+# ARM64 image to ECR dev. The Trivy CRITICAL scan gates the push.
+# It lives at the top level of .github/workflows/ because GitHub can't call
+# reusable workflows from subfolders such as reusable/.
 #
 # Called by build-push.yml once per changed service (matrix strategy).
 # All AWS credentials come through the caller via "secrets: inherit".
 #
 # Inputs:
-#   service        — ECR/Helm service name (e.g. "customers-service")
-#   sha            — 7-character commit SHA used as the image tag
-#   aws-region     — AWS region where ECR lives (default: eu-central-1)
-#   aws-account-id — AWS account ID used to construct the ECR registry URL
+#   service — ECR/Helm service name (e.g. "customers-service")
+#   sha     — 7-character commit SHA used as the image tag
 #
-# Required secrets (passed via "secrets: inherit" from caller):
-#   AWS_ROLE_ARN — OIDC IAM role ARN (petclinic-github-actions-role)
+# Required secret (passed via "secrets: inherit" from caller):
+#   AWS_ROLE_ARN   — OIDC IAM role ARN (petclinic-github-actions-role)
+#
+# Required repository variables (vars.*, readable from this called workflow):
+#   AWS_REGION     — eu-central-1
+#   AWS_ACCOUNT_ID — AWS account ID used to construct the ECR registry URL
 
 name: Build, Scan, Push (reusable)
 
@@ -26,15 +30,6 @@ on:
         type: string
       sha:
         description: "7-character commit SHA used as the Docker image tag"
-        required: true
-        type: string
-      aws-region:
-        description: "AWS region where ECR repositories are hosted"
-        required: false
-        type: string
-        default: "eu-central-1"
-      aws-account-id:
-        description: "AWS account ID for constructing the ECR registry URL"
         required: true
         type: string
 
@@ -53,7 +48,8 @@ jobs:
       # Maven/Docker image produced locally by the buildDocker profile
       SOURCE_IMAGE: springcommunity/spring-petclinic-${{ inputs.service }}
       # ECR target image (dev environment)
-      TARGET_IMAGE: ${{ inputs.aws-account-id }}.dkr.ecr.${{ inputs.aws-region }}.amazonaws.com/petclinic-dev/${{ inputs.service }}:${{ inputs.sha }}
+      ECR_REGISTRY: ${{ vars.AWS_ACCOUNT_ID }}.dkr.ecr.${{ vars.AWS_REGION }}.amazonaws.com
+      TARGET_IMAGE: ${{ vars.AWS_ACCOUNT_ID }}.dkr.ecr.${{ vars.AWS_REGION }}.amazonaws.com/petclinic-dev/${{ inputs.service }}:${{ inputs.sha }}
 
     steps:
       # TODO(security): pin each action to a full commit SHA to prevent supply-chain
@@ -88,13 +84,13 @@ jobs:
         uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
-          aws-region: ${{ inputs.aws-region }}
+          aws-region: ${{ vars.AWS_REGION }}
 
       - name: Login to Amazon ECR
         id: ecr-login
         uses: aws-actions/amazon-ecr-login@v2
         with:
-          region: ${{ inputs.aws-region }}
+          region: ${{ vars.AWS_REGION }}
 
       # ── Build ──────────────────────────────────────────────────────────────
       # Builds the single service module and its upstream parents (-am).
@@ -114,31 +110,43 @@ jobs:
 
       # ── Trivy scanning ─────────────────────────────────────────────────────
 
-      # Informational only — does not block the push.
-      # In production change exit-code to "1" to gate on CRITICAL CVEs.
-      - name: Trivy scan — CRITICAL (informational)
+      # Gate: any CRITICAL vulnerability fails this step (exit code 1), so the
+      # tag and push steps below never run and the image never reaches ECR.
+      # Accepted CVEs go in .trivyignore (see the platform repo's docs/runbook.md).
+      - name: Trivy scan — CRITICAL (gate, blocks push)
         uses: aquasecurity/trivy-action@0.35.0
         with:
           image-ref: ${{ env.SOURCE_IMAGE }}
           format: table
           output: trivy-critical-${{ inputs.service }}.txt
-          exit-code: "0"
-          ignore-unfixed: true
+          exit-code: "1"
           severity: CRITICAL
           trivyignores: .trivyignore
 
-      # Step 2: HIGH scan — informational only, does not block the push.
-      - name: Trivy scan — HIGH (informational)
+      # HIGH vulnerabilities warn but never block.
+      - name: Trivy scan — HIGH (warning only)
         if: always()
         uses: aquasecurity/trivy-action@0.35.0
         with:
           image-ref: ${{ env.SOURCE_IMAGE }}
-          format: table
-          output: trivy-high-${{ inputs.service }}.txt
+          format: json
+          output: trivy-high-${{ inputs.service }}.json
           exit-code: "0"
-          ignore-unfixed: true
           severity: HIGH
           trivyignores: .trivyignore
+
+      - name: Warn on HIGH vulnerabilities
+        if: always()
+        run: |
+          f="trivy-high-${{ inputs.service }}.json"
+          [ -f "$f" ] || exit 0
+          count=$(jq '[.Results[]?.Vulnerabilities[]?] | length' "$f")
+          if [ "$count" -gt 0 ]; then
+            ids=$(jq -r '[.Results[]?.Vulnerabilities[]?.VulnerabilityID] | unique | join(", ")' "$f")
+            echo "::warning title=Trivy HIGH (${{ inputs.service }})::${count} HIGH vulnerabilities (not blocking): ${ids}"
+          else
+            echo "No HIGH vulnerabilities."
+          fi
 
       - name: Upload Trivy scan results
         if: always()
@@ -147,13 +155,13 @@ jobs:
           name: trivy-results-${{ inputs.service }}-${{ inputs.sha }}
           path: |
             trivy-critical-${{ inputs.service }}.txt
-            trivy-high-${{ inputs.service }}.txt
+            trivy-high-${{ inputs.service }}.json
           if-no-files-found: warn
           retention-days: 30
 
       # ── Tag and push ───────────────────────────────────────────────────────
-      # Trivy scan complete — tag the Maven-built image with the commit SHA and
-      # push to the dev ECR repository.
+      # Only reached when the CRITICAL gate passed: tag the Maven-built image
+      # with the 7-character commit SHA and push it to the dev ECR repository.
       - name: Tag image with commit SHA
         run: |
           docker tag "${{ env.SOURCE_IMAGE }}" "${{ env.TARGET_IMAGE }}"
@@ -167,5 +175,4 @@ jobs:
       - name: Logout from ECR
         if: always()
         run: |
-          docker logout \
-            "${{ inputs.aws-account-id }}.dkr.ecr.${{ inputs.aws-region }}.amazonaws.com"
+          docker logout "${{ env.ECR_REGISTRY }}"

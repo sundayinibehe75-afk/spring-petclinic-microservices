@@ -6,16 +6,17 @@
 # pushes to ECR (dev), then dispatches an event to the platform repo so
 # update-image-tags.yml can commit the new tag to helm-values/.
 #
-# Prerequisites — GitHub repository SECRETS:
-#   AWS_ROLE_ARN        — OIDC IAM role ARN (output of petclinic github-oidc module)
-#   PLATFORM_REPO_TOKEN — GitHub PAT with contents:write + metadata:read on the
-#                         platform repo. Create at Settings → Developer settings →
-#                         PATs → Fine-grained, scoped to pravinmishraaws/petclinic-platform.
+# Prerequisites — GitHub repository SECRETS (sensitive values only):
+#   AWS_ROLE_ARN        — OIDC IAM role ARN (petclinic-github-actions-role, output
+#                         github_actions_role_arn of the platform repo's dev Terraform)
+#   PLATFORM_REPO_TOKEN — GitHub PAT with contents:write on the platform repo,
+#                         created by hand before the first run. Fine-grained PAT
+#                         scoped to sundayinibehe75-afk/petclinic-platform.
 #
-# Prerequisites — GitHub repository VARIABLES:
-#   AWS_REGION      — AWS region (eu-central-1)
-#   AWS_ACCOUNT_ID  — AWS account ID (used to construct ECR registry URL)
-#   PLATFORM_REPO   — Platform repository path (pravinmishraaws/petclinic-platform)
+# Prerequisites — GitHub repository VARIABLES (non-sensitive values):
+#   AWS_REGION      — eu-central-1
+#   AWS_ACCOUNT_ID  — AWS account ID (used to construct the ECR registry URL)
+#   PLATFORM_REPO   — sundayinibehe75-afk/petclinic-platform (dispatch target)
 #
 # Reusable workflow:
 #   .github/workflows/ecr-build-push.yml handles the per-service build,
@@ -106,9 +107,10 @@ jobs:
           fi
 
   # ── Job 2: Build, scan, push (one job per changed service) ──────────────────
-  # Each matrix entry calls the reusable ecr-login workflow which handles:
-  #   checkout → JDK → QEMU → Buildx → OIDC auth → ECR login →
-  #   Maven build → Trivy CRITICAL gate → Trivy HIGH info → tag → push
+  # Each matrix entry calls the reusable ecr-build-push.yml workflow, which does:
+  #   checkout → JDK 17 + Maven → QEMU → Buildx → OIDC auth → ECR login →
+  #   Maven build (linux/arm64) → Trivy CRITICAL gate → Trivy HIGH warnings →
+  #   tag → push
   #
   # fail-fast: false — a failure in one service does not cancel others.
   build:
@@ -121,14 +123,14 @@ jobs:
       fail-fast: false
     uses: ./.github/workflows/ecr-build-push.yml
     with:
-      service:        ${{ matrix.service }}
-      sha:            ${{ needs.detect-changes.outputs.sha }}
-      aws-region:     ${{ vars.AWS_REGION || 'eu-central-1' }}
-      aws-account-id: ${{ vars.AWS_ACCOUNT_ID }}
+      service: ${{ matrix.service }}
+      sha:     ${{ needs.detect-changes.outputs.sha }}
+    # The reusable workflow reads vars.AWS_REGION and vars.AWS_ACCOUNT_ID itself;
+    # secrets: inherit passes AWS_ROLE_ARN.
     secrets: inherit
 
   # ── Job 3: Notify platform repo ─────────────────────────────────────────────
-  # Fires a repository_dispatch to pravinmishraaws/petclinic-platform once all
+  # Fires a repository_dispatch to vars.PLATFORM_REPO (the platform repo) once all
   # build jobs succeed. The platform repo's update-image-tags.yml picks this up
   # and commits the new image tag to helm-values/{service}.yaml for ArgoCD.
   #
