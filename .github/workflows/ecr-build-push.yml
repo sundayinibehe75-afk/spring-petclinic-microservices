@@ -7,6 +7,9 @@
 #
 # Called by build-push.yml once per changed service (matrix strategy).
 # All AWS credentials come through the caller via "secrets: inherit".
+# OIDC credentials + ECR login come from the composite action
+# .github/actions/ecr-login (PETPLAT-53), which runs inside this job so the
+# Docker login reaches the push step.
 #
 # Inputs:
 #   service — ECR/Helm service name (e.g. "customers-service")
@@ -80,17 +83,13 @@ jobs:
         uses: docker/setup-buildx-action@v3
 
       # ── AWS authentication (OIDC — no long-lived credentials) ──────────────
-      - name: Configure AWS credentials via OIDC
-        uses: aws-actions/configure-aws-credentials@v4
+      # Composite action (PETPLAT-53): configure-aws-credentials + amazon-ecr-login.
+      - name: Log in to Amazon ECR (OIDC)
+        id: ecr-login
+        uses: ./.github/actions/ecr-login
         with:
           role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
           aws-region: ${{ vars.AWS_REGION }}
-
-      - name: Login to Amazon ECR
-        id: ecr-login
-        uses: aws-actions/amazon-ecr-login@v2
-        with:
-          region: ${{ vars.AWS_REGION }}
 
       # ── Build ──────────────────────────────────────────────────────────────
       # Builds the single service module and its upstream parents (-am).

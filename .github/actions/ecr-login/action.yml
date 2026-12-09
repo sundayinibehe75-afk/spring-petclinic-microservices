@@ -1,0 +1,52 @@
+# ecr-login (composite action, PETPLAT-53)
+#
+# Assumes the GitHub OIDC role and logs Docker in to Amazon ECR.
+#
+# A composite action, not a reusable workflow: a reusable workflow runs as its
+# own job on a separate runner, so the AWS credentials and the Docker login
+# would not reach the job that runs "docker push". A composite action runs its
+# steps inside the calling job.
+#
+# Composite actions cannot read the secrets context, so the caller passes the
+# role ARN and region as inputs. The calling job needs "id-token: write".
+#
+# Usage (after actions/checkout):
+#   - name: Log in to Amazon ECR (OIDC)
+#     id: ecr-login
+#     uses: ./.github/actions/ecr-login
+#     with:
+#       role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+#       aws-region: ${{ vars.AWS_REGION }}
+
+name: ECR login (OIDC)
+description: Assume the GitHub OIDC role and log Docker in to Amazon ECR
+
+inputs:
+  role-to-assume:
+    description: ARN of the OIDC IAM role (petclinic-github-actions-role)
+    required: true
+  aws-region:
+    description: AWS region of the ECR registry (eu-central-1)
+    required: true
+
+outputs:
+  registry:
+    description: ECR registry host ({account}.dkr.ecr.{region}.amazonaws.com)
+    value: ${{ steps.ecr-login.outputs.registry }}
+
+runs:
+  using: composite
+  steps:
+    # TODO(security): pin each action to a full commit SHA to prevent supply-chain
+    # attacks. Replace "@vN" with "@<sha>  # vN.N.N" once SHAs are verified.
+    - name: Configure AWS credentials via OIDC
+      uses: aws-actions/configure-aws-credentials@v4
+      with:
+        role-to-assume: ${{ inputs.role-to-assume }}
+        aws-region: ${{ inputs.aws-region }}
+
+    - name: Login to Amazon ECR
+      id: ecr-login
+      uses: aws-actions/amazon-ecr-login@v2
+      with:
+        region: ${{ inputs.aws-region }}

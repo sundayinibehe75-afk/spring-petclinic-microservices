@@ -22,6 +22,11 @@
 #   .github/workflows/ecr-build-push.yml handles the per-service build,
 #   Trivy scan, and ECR push. This file orchestrates change detection and
 #   the post-push dispatch only.
+#
+# Composite action (PETPLAT-53):
+#   .github/actions/ecr-login does the OIDC credentials + ECR login inside the
+#   build job. It is a composite action, not a reusable workflow, because
+#   credentials and the Docker login don't carry between jobs.
 
 name: Build and Push Docker Images
 
